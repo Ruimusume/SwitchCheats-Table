@@ -19,7 +19,7 @@ except ImportError:
     wt = None
 
 APP_NAME = "Switch Cheats Table (Noexes / sys-botbase / Emu)"
-APP_VER = "1.0.0"
+APP_VER = "1.0.2"
 
 # ---------------------------------------------------------------- 连接参数
 DEFAULT_IP = "192.168.0.0"      # sys-botbase / Noexes 的 Switch IP
@@ -3380,9 +3380,11 @@ class GdbEmu(object):
     def _mirror_addr(self, addr):
         """堆地址的另一块映射窗口（Heap ↔ alias）；不在 Heap 区间就原样返回。
 
-        读写都先试原地址、失败再用这个地址兜底，不依赖布局探测结果（兼容
-        Eden 与 Lichii 两种堆窗口）。
+        只有 Eden 式逻辑堆才需要换算：Lichii 的 Heap 是直接映射，alias 又是
+        另一份内容（实测同址大多不同），direct 时绝不能 mirror。
         """
+        if self._heap_direct():
+            return addr
         h0, h1 = self.heap_addr or 0, self.heap_end or 0
         a0 = self.alias_addr or 0
         if h0 and h1 > h0 and h0 <= addr < h1:
@@ -3622,9 +3624,14 @@ class GdbEmu(object):
             code = sorted([r for r in self.maps
                            if r[2] != "Free" and "x" in r[2].lower()],
                           key=lambda r: r[0])
-            if code:
+            if len(code) >= 2:
                 # 第一个可执行段是 rtld，第二个才是主模块（和 Breeze/emuhost 一致）
-                start, stop, _perm, name = code[1] if len(code) > 1 else code[0]
+                start, stop, _perm, name = code[1]
+                info = "%s %.1f MB" % (name, (stop - start) / 1048576.0)
+                break
+            if len(code) == 1 and (code[0][1] - code[0][0]) >= 0x100000:
+                # 只有一个可执行段且够大：没有单独的 rtld，直接当主模块
+                start, stop, _perm, name = code[0]
                 info = "%s %.1f MB" % (name, (stop - start) / 1048576.0)
                 break
             if note:
@@ -3795,7 +3802,7 @@ class PtrExpr(object):
         try:
             return int(tok, 16)
         except ValueError:
-            raise LinkError("不认识的符号：%s（只支持 main / heap 和十六进制数）" % tok)
+            raise LinkError("不认识的符号：%s（只支持 main / heap / alias 和十六进制数）" % tok)
 
 
 def validate_project_expr(text):
@@ -7701,12 +7708,34 @@ class App(object):
             return False
         return True
 
+    def _ensure_maps_fresh(self, force=False):
+        """模拟器：用之前按当前映射现刷一次（不猜「加载完」，emuhost 的做法）。
+
+        节流 0.8 秒；刷新后重算 _heap_direct 缓存和可执行段表。
+        """
+        n = self.n
+        if not n or not isinstance(n, GdbEmu):
+            return
+        now = time.time()
+        if not force and now - getattr(self, "_maps_ts", 0.0) < 0.8:
+            return
+        try:
+            n.all_regions(refresh=True)
+            n._code = [(r.addr, r.end) for r in (n.regions or []) if r.perm & 4]
+            self._maps_ts = now
+        except Exception:               # noqa: BLE001
+            pass
+
     def eval_pointer(self, text, trace=None):
         n = self.n
         if not n:
             raise LinkError("先连接")
+        self._ensure_maps_fresh()
         syms = {"main": getattr(n, "main_addr", 0) or 0,
                 "heap": heap_base_of(n)}
+        a0 = getattr(n, "alias_addr", 0) or 0
+        if a0:
+            syms["alias"] = a0
         if not syms["main"]:
             raise LinkError("还不知道 main 地址（先连接）")
 
@@ -8087,7 +8116,7 @@ class App(object):
         main = getattr(n, "main_addr", 0) or 0
         if not main:
             raise LinkError("还不知道 main 地址（先连接）")
-        heap = getattr(n, "heap_addr", 0) or 0
+        heap = heap_base_of(n)
         alias = getattr(n, "alias_addr", 0) or 0
         return prog.run(n.read, n.write, main, heap, alias)
 
@@ -8109,10 +8138,11 @@ class App(object):
         self.status.config(text="正在开启 %s…" % c["name"])
 
         def job():
+            self._ensure_maps_fresh()
             main = getattr(n, "main_addr", 0) or 0
             if not main:
                 raise LinkError("还不知道 main 地址（先连接）")
-            heap = getattr(n, "heap_addr", 0) or 0
+            heap = heap_base_of(n)
             alias = getattr(n, "alias_addr", 0) or 0
             saved = []
             seen = set()
@@ -8982,6 +9012,7 @@ class App(object):
         self.status.config(text="正在解析地址…")
 
         def job():
+            self._ensure_maps_fresh(force=bool(force))
             out = []
             for i, c in rows:
                 if is_asm_kind(c.get("kind")):
