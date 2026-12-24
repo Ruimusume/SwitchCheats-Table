@@ -1,3 +1,4 @@
+import copy
 import ctypes
 import json
 import os
@@ -135,8 +136,14 @@ def normalize_levels(items):
         prev = c
 
 
-TABLE_COLUMNS = ("name", "kind", "addr", "type", "value", "now",
+TABLE_COLUMNS = ("refresh", "name", "kind", "addr", "type", "value", "now",
                  "state", "action")
+CLIP_MARK = "nxcheats_project"
+# 复制项目时不带走的运行状态（锁定、地址、读数、Switch 缓存等）
+COPY_DROP_KEYS = ("on", "sw_on", "addr", "addr_ok", "addr_err", "state",
+                  "now", "now_type", "pending", "wb", "orig", "orig_addr",
+                  "paused", "_sw_saved", "_sw_prog", "_sw_prog_code",
+                  "_opt_cache", "_opt_cache_sig", "_opt_cache_opts")
 TYPE_NAME_OF = {1: "1 字节", 2: "2 字节", 3: "3 字节", 4: "4 字节",
                 6: "6 字节", 7: "7 字节", 8: "8 字节"}
 CODE_WORD = re.compile(r"^[0-9A-Fa-f]{8}$")
@@ -1774,6 +1781,8 @@ def entry_from_dict(it, fallback_name="项目", default_hex=True):
         "on_writes": on_writes,
         "off_writes": off_writes,
         "options": opts, "sel": sel, "mode": mode, "on": False,
+        "refresh": (bool(it.get("refresh"))
+                    if kind == "数值修改/锁定" else False),
         "sw_on": False, "addr_ok": None, "addr_err": "",
     }
 
@@ -1808,7 +1817,9 @@ def entry_to_dict(c):
             "off_type": off_type,
             "options": c.get("options") or [],
             "sel": c.get("sel") if isinstance(c.get("sel"), int) else 0,
-            "mode": mode}
+            "mode": mode,
+            "refresh": (bool(c.get("refresh"))
+                        if kind == "数值修改/锁定" else False)}
 
 
 def place_on_root(win, root, w=None, h=None):
@@ -1837,7 +1848,7 @@ def msgbox(root, title, text, buttons):
     win.resizable(False, False)
     body = ttk.Frame(win, padding=(20, 16, 20, 12))
     body.pack(fill="both", expand=True)
-    tk.Label(body, text=str(text or ""), font=("Microsoft YaHei UI", 9),
+    tk.Label(body, text=str(text or ""), font=UI_FONT,
              justify="left", anchor="w", wraplength=480).pack(anchor="w")
     bar = ttk.Frame(body)
     bar.pack(fill="x", pady=(14, 0))
@@ -1895,7 +1906,7 @@ class Tip(object):
         self.tip.wm_geometry("+%d+%d" % (x, y))
         tk.Label(self.tip, text=self.text, background="#ffffe0",
                  relief="solid", borderwidth=1,
-                 font=("Microsoft YaHei UI", 9)).pack()
+                 font=UI_FONT).pack()
 
     def hide(self, ev=None):
         if self.tip:
@@ -1985,6 +1996,7 @@ def save_nct(path, cheats, tid=0, bid="", columns=None, datasets=None):
         if kind == "数值修改/锁定":
             attrs["mode"] = c.get("mode") if c.get("mode") in MODES else "修改"
             attrs["inputHex"] = ("1" if c.get("hex") is not False else "0")
+            attrs["refresh"] = "1" if c.get("refresh") else "0"
         if kind == SWITCH_KIND and switch_has_off(c):
             off_typ = c.get("off_type")
             if off_typ in TYPES or is_byte_array_type(off_typ):
@@ -2201,6 +2213,8 @@ def load_nct(path, meta=None):
                 else ("锁定" if raw_kind == "下拉列表" else "修改"))
         if kind != "数值修改/锁定":
             mode = ""
+        refresh = (kind == "数值修改/锁定"
+                   and (p.get("refresh") or "0") in ("1", "true", "True"))
         hexv = (p.get("hex") or "1") not in ("0", "false", "False")
         if kind == SWITCH_KIND:
             if not value_text.strip():
@@ -2255,6 +2269,7 @@ def load_nct(path, meta=None):
             "on_writes": on_writes,
             "off_writes": off_writes,
             "options": opts, "sel": sel, "mode": mode, "on": False,
+            "refresh": refresh,
             "sw_on": False, "addr_ok": None, "addr_err": "",
             "data_ref": ref,
             "color": norm_color(p.get("color")),
@@ -2404,6 +2419,736 @@ def attach_scroll(wrap, widget, horizontal=False):
     widget.bind("<Configure>", lambda e: xcommand(*widget.xview()), add="+")
     widget.bind("<ButtonRelease-1>", lambda e: xcommand(*widget.xview()), add="+")
     return sb
+
+
+class CanvasTable(tk.Canvas):
+    """轻量自绘表格：只画可见行，替代 Treeview（拖动/滚动更快）。
+
+    兼容 NxCheats 用到的 Treeview 接口：columns / column / heading /
+    insert / delete / set / bbox / identify_* / selection / yview / xview。
+    """
+
+    _MISSING = object()
+
+    def __init__(self, parent, columns=(), **kw):
+        kw.setdefault("background", "#FFFFFF")
+        kw.setdefault("highlightthickness", 0)
+        kw.setdefault("bd", 0)
+        kw.setdefault("takefocus", 1)
+        super(CanvasTable, self).__init__(parent, **kw)
+        import tkinter.font as tkfont
+        self._columns = tuple(columns)
+        self._headings = {c: c for c in self._columns}
+        self._heading_anchor = {c: "center" for c in self._columns}
+        self._widths = {c: 80 for c in self._columns}
+        self._hidden = set()
+        self._minwidths = {c: 20 for c in self._columns}
+        self._anchors = {c: "center" for c in self._columns}
+        self._stretch = {c: False for c in self._columns}
+        self._tags = {}
+        self._rows = []
+        self._row_by_iid = {}
+        self._selection = set()
+        self._sel_anchor = None
+        self._yscroll = 0
+        self._xscroll = 0
+        self._yscrollcommand = None
+        self._xscrollcommand = None
+        self._redraw_job = None
+        self._sel_event_job = None
+        self._font = tkfont.Font(font=UI_FONT)
+        self._measure_cache = {}
+        try:
+            st = ttk.Style(self)
+            rh = st.lookup("Grid.Treeview", "rowheight")
+            base_h = max(20, int(float(rh))) if rh else 24
+        except (tk.TclError, ValueError):
+            base_h = 24
+        self._row_h = max(20, base_h - 4)   # 数据行高比原来少 4px
+        self._header_h = 20                 # 列标题表头行高 20px
+        self._col_drag = None
+        self._last_view_size = None
+        self.bind("<Configure>", self._table_configure, add="+")
+        self.bind("<MouseWheel>", self._table_wheel, add="+")
+        self.bind("<ButtonPress-1>", self._col_press, add="+")
+        self.bind("<B1-Motion>", self._col_motion, add="+")
+        self.bind("<ButtonRelease-1>", self._col_release, add="+")
+        self.bind("<Motion>", self._hover_motion, add="+")
+        self.bind("<Leave>", self._hover_leave, add="+")
+
+    # ---------- 尺寸 / 滚动 ----------
+    def is_column_visible(self, cid):
+        return cid in self._columns and cid not in self._hidden
+
+    def hidden_columns(self):
+        return tuple(c for c in self._columns if c in self._hidden)
+
+    def show_column(self, cid, visible=True):
+        """显示 / 隐藏一列（描述列始终显示）。"""
+        if cid not in self._columns or cid == "name":
+            return False
+        if visible:
+            if cid not in self._hidden:
+                return False
+            self._hidden.discard(cid)
+        else:
+            if cid in self._hidden:
+                return False
+            self._hidden.add(cid)
+        self._clamp_scroll()
+        self._schedule_redraw()
+        try:
+            self.after_idle(self._notify_scroll)
+            self.event_generate("<<ColumnsChanged>>", when="tail")
+        except tk.TclError:
+            pass
+        return True
+
+    def _total_width(self):
+        return sum(self._widths.get(c, 80) for c in self._columns
+                   if c not in self._hidden)
+
+    def _view_size(self):
+        try:
+            return max(1, self.winfo_width()), max(1, self.winfo_height())
+        except tk.TclError:
+            return 1, 1
+
+    def _max_yscroll(self):
+        _w, h = self._view_size()
+        body_h = max(1, h - self._header_h)
+        return max(0, len(self._rows) * self._row_h - body_h)
+
+    def _max_xscroll(self):
+        w, _h = self._view_size()
+        return max(0, self._total_width() - w)
+
+    def _clamp_scroll(self):
+        self._yscroll = max(0, min(self._yscroll, self._max_yscroll()))
+        self._xscroll = max(0, min(self._xscroll, self._max_xscroll()))
+
+    def _y_fractions(self):
+        n = len(self._rows)
+        _w, h = self._view_size()
+        if not n:
+            return 0.0, 1.0
+        body_h = max(1, h - self._header_h)
+        vis = max(1, body_h // self._row_h)
+        first = self._yscroll / float(self._row_h)
+        y0 = max(0.0, min(1.0, first / n))
+        y1 = max(y0, min(1.0, (first + vis) / n))
+        return y0, y1
+
+    def _x_fractions(self):
+        w, _h = self._view_size()
+        tw = self._total_width()
+        if tw <= 0 or w >= tw:
+            return 0.0, 1.0
+        x0 = max(0.0, min(1.0, self._xscroll / float(tw)))
+        x1 = max(x0, min(1.0, (self._xscroll + w) / float(tw)))
+        return x0, x1
+
+    def _notify_scroll(self):
+        try:
+            self._clamp_scroll()
+            if self._yscrollcommand:
+                self._yscrollcommand(*self._y_fractions())
+            if self._xscrollcommand:
+                self._xscrollcommand(*self._x_fractions())
+        except tk.TclError:
+            pass
+
+    def yview(self, *args):
+        if not args:
+            return self._y_fractions()
+        cmd = args[0]
+        if cmd == "moveto" and len(args) >= 2:
+            self._yscroll = int(float(args[1]) * len(self._rows) * self._row_h)
+        elif cmd == "scroll" and len(args) >= 2:
+            try:
+                amount = int(args[1])
+            except (TypeError, ValueError):
+                amount = 0
+            unit = args[2] if len(args) >= 3 else "units"
+            if unit == "pages":
+                _w, h = self._view_size()
+                amount *= max(1, (h - self._header_h) // self._row_h)
+            self._yscroll += amount * self._row_h
+        else:
+            return None
+        self._clamp_scroll()
+        self._redraw()
+        self._notify_scroll()
+        return None
+
+    def yview_scroll(self, number, what):
+        return self.yview("scroll", number, what)
+
+    def xview(self, *args):
+        if not args:
+            return self._x_fractions()
+        cmd = args[0]
+        if cmd == "moveto" and len(args) >= 2:
+            self._xscroll = int(float(args[1]) * self._total_width())
+        elif cmd == "scroll" and len(args) >= 2:
+            try:
+                amount = int(args[1])
+            except (TypeError, ValueError):
+                amount = 0
+            unit = args[2] if len(args) >= 3 else "units"
+            step = 40 if unit != "pages" else max(40, self._view_size()[0])
+            self._xscroll += amount * step
+        else:
+            return None
+        self._clamp_scroll()
+        self._redraw()
+        self._notify_scroll()
+        return None
+
+    def xview_scroll(self, number, what):
+        return self.xview("scroll", number, what)
+
+    def _table_configure(self, ev=None):
+        self._clamp_scroll()
+        try:
+            size = (self.winfo_width(), self.winfo_height())
+        except tk.TclError:
+            return
+        last = self._last_view_size
+        self._last_view_size = size
+        if last is not None and last[1] == size[1] and last[0] != size[0]:
+            # 仅宽度变化：列宽固定、行位置不变，不重建画布项；
+            # 只更新滚动条和控件位置即可（新露出的区域本来就是白底）。
+            try:
+                self.after_idle(self._notify_scroll)
+            except tk.TclError:
+                pass
+            return
+        self._schedule_redraw()
+        try:
+            self.after_idle(self._notify_scroll)
+        except tk.TclError:
+            pass
+
+    def _table_wheel(self, ev):
+        self.yview_scroll(-1 if ev.delta > 0 else 1, "units")
+        return "break"
+
+    def _sep_at(self, x, y):
+        """鼠标在表头某列右边界附近时，返回该列 id（refresh 固定不返回）。"""
+        if not (0 <= y <= self._header_h):
+            return None
+        px = x + self._xscroll
+        acc = 0
+        for cid in self._columns:
+            if cid in self._hidden:
+                continue
+            cw = self._widths.get(cid, 80)
+            acc += cw
+            if abs(px - acc) <= 4:
+                return None if cid == "refresh" else cid
+        return None
+
+    def _hover_motion(self, ev):
+        if self._col_drag or (getattr(ev, "state", 0) & 0x100):
+            return None
+        want = "sb_h_double_arrow" if self._sep_at(ev.x, ev.y) else ""
+        if getattr(self, "_hover_cursor", None) != want:
+            self._hover_cursor = want
+            try:
+                self.configure(cursor=want)
+            except tk.TclError:
+                pass
+        return None
+
+    def _hover_leave(self, ev=None):
+        if self._col_drag:
+            return None
+        self._hover_cursor = ""
+        try:
+            self.configure(cursor="")
+        except tk.TclError:
+            pass
+        return None
+
+    def _col_press(self, ev):
+        """表头分隔线拖动列宽；点击数据行则选中该行。"""
+        sep = self._sep_at(ev.x, ev.y)
+        if sep:
+            self._col_drag = (sep, ev.x, self._widths.get(sep, 80))
+            self._hover_cursor = "sb_h_double_arrow"
+            try:
+                self.configure(cursor="sb_h_double_arrow")
+            except tk.TclError:
+                pass
+            return "break"
+        iid = self.identify_row(ev.y)
+        if iid:
+            self.select_for_click(iid, getattr(ev, "state", 0))
+        return None
+
+    def select_for_click(self, iid, state=0):
+        """点击行选择：Shift 范围多选、Ctrl 切换、普通点击（已选行保留多选方便拖动）。"""
+        iid = str(iid)
+        if iid not in self._row_by_iid:
+            return
+        shift = bool(state & 0x1)
+        ctrl = bool(state & 0x4)
+        if shift and self._sel_anchor in self._row_by_iid:
+            order = [r["iid"] for r in self._rows]
+            a = order.index(self._sel_anchor)
+            b = order.index(iid)
+            lo, hi = (a, b) if a <= b else (b, a)
+            rng = order[lo:hi + 1]
+            if ctrl:
+                self.selection_set(*(set(self._selection) | set(rng)))
+            else:
+                self.selection_set(*rng)
+            self._sel_anchor = order[a]
+        elif ctrl:
+            if iid in self._selection:
+                self.selection_remove(iid)
+            else:
+                self.selection_set(*(set(self._selection) | {iid}))
+                self._sel_anchor = iid
+        else:
+            if iid not in self._selection:
+                self.selection_set(iid)
+            self._sel_anchor = iid
+        try:
+            self.focus_set()
+        except tk.TclError:
+            pass
+
+    def _col_motion(self, ev):
+        if not self._col_drag:
+            return None
+        cid, x0, w0 = self._col_drag
+        nw = max(self._minwidths.get(cid, 20), w0 + (ev.x - x0))
+        if self._widths.get(cid) != nw:
+            self._widths[cid] = nw
+            self._clamp_scroll()
+            self._redraw()
+            self._notify_scroll()
+            try:
+                self.event_generate("<<ColumnsChanged>>", when="tail")
+            except tk.TclError:
+                pass
+        return "break"
+
+    def _col_release(self, ev=None):
+        if self._col_drag:
+            self._col_drag = None
+            self._hover_cursor = ""
+            try:
+                self.configure(cursor="")
+            except tk.TclError:
+                pass
+            try:
+                self.event_generate("<<ColumnsChanged>>", when="tail")
+            except tk.TclError:
+                pass
+        return None
+
+    # ---------- 配置 / 列 ----------
+    def configure(self, cnf=None, **kw):
+        if isinstance(cnf, str) and cnf in ("yscrollcommand", "xscrollcommand"):
+            return getattr(self, "_" + cnf)
+        changed = False
+        if isinstance(cnf, dict):
+            cnf = dict(cnf)
+            for k in ("yscrollcommand", "xscrollcommand"):
+                if k in cnf:
+                    setattr(self, "_" + k, cnf.pop(k))
+                    changed = True
+            if not cnf:
+                cnf = None
+        for k in ("yscrollcommand", "xscrollcommand"):
+            if k in kw:
+                setattr(self, "_" + k, kw.pop(k))
+                changed = True
+        res = super(CanvasTable, self).configure(cnf, **kw)
+        if changed:
+            try:
+                self.after_idle(self._notify_scroll)
+            except tk.TclError:
+                pass
+        return res
+
+    config = configure
+
+    def __getitem__(self, key):
+        if key == "columns":
+            return self._columns
+        return super(CanvasTable, self).__getitem__(key)
+
+    def column(self, cid, option=None, **kw):
+        if option == "width":
+            return int(self._widths.get(cid, 80))
+        if option is not None:
+            if option == "minwidth":
+                return int(self._minwidths.get(cid, 20))
+            if option == "anchor":
+                return self._anchors.get(cid, "center")
+            if option == "stretch":
+                return bool(self._stretch.get(cid, False))
+            return None
+        self._clamp_scroll()
+        if "width" in kw:
+            try:
+                w = max(1, int(kw["width"]))
+                self._widths[cid] = 33 if cid == "refresh" else w
+            except (TypeError, ValueError):
+                pass
+        if "minwidth" in kw:
+            try:
+                self._minwidths[cid] = max(1, int(kw["minwidth"]))
+            except (TypeError, ValueError):
+                pass
+        if "anchor" in kw:
+            self._anchors[cid] = kw["anchor"]
+        if "stretch" in kw:
+            self._stretch[cid] = bool(kw["stretch"])
+        self._clamp_scroll()
+        self._schedule_redraw()
+        try:
+            self.after_idle(self._notify_scroll)
+        except tk.TclError:
+            pass
+        return None
+
+    def heading(self, cid, text=_MISSING, anchor=None, **kw):
+        if text is self._MISSING and anchor is None and not kw:
+            return {"text": self._headings.get(cid, cid),
+                    "anchor": self._heading_anchor.get(cid, "center")}
+        if text is not self._MISSING:
+            self._headings[cid] = text
+        if anchor is not None:
+            self._heading_anchor[cid] = anchor
+        self._schedule_redraw()
+        return None
+
+    def tag_configure(self, tag, **kw):
+        self._tags[tag] = dict(kw)
+
+    # ---------- 行数据 ----------
+    def insert(self, parent, index, iid=None, values=(), tags=()):
+        if iid is None:
+            iid = str(len(self._rows))
+        iid = str(iid)
+        vals = ["" if v is None else str(v) for v in values]
+        if len(vals) < len(self._columns):
+            vals.extend([""] * (len(self._columns) - len(vals)))
+        row = {"iid": iid, "values": vals, "tags": tuple(tags or ())}
+        if iid in self._row_by_iid:
+            old = self._row_by_iid[iid]
+            idx = self._rows.index(old)
+            self._rows[idx] = row
+        else:
+            self._rows.append(row)
+        self._rebuild_index()
+        self._schedule_redraw()
+        try:
+            self.after_idle(self._notify_scroll)
+        except tk.TclError:
+            pass
+        return iid
+
+    def delete(self, *iids):
+        if not iids:
+            return
+        if iids == ("all",):
+            ids = set(self._row_by_iid)
+        else:
+            ids = set(str(x) for x in iids)
+        if not ids:
+            return
+        self._rows = [r for r in self._rows if r["iid"] not in ids]
+        self._selection -= ids
+        self._rebuild_index()
+        if not self._rows:
+            self._yscroll = 0
+        self._clamp_scroll()
+        self._schedule_redraw()
+        self._emit_select()
+        try:
+            self.after_idle(self._notify_scroll)
+        except tk.TclError:
+            pass
+
+    def _rebuild_index(self):
+        self._row_by_iid = {r["iid"]: r for r in self._rows}
+
+    def exists(self, iid):
+        return str(iid) in self._row_by_iid
+
+    def get_children(self):
+        return tuple(r["iid"] for r in self._rows)
+
+    def set(self, iid, column=None, value=_MISSING):
+        row = self._row_by_iid.get(str(iid))
+        if row is None:
+            return None
+        if column is None:
+            return {c: row["values"][i] for i, c in enumerate(self._columns)}
+        try:
+            ci = self._columns.index(column)
+        except ValueError:
+            return None
+        if value is self._MISSING:
+            return row["values"][ci]
+        new = "" if value is None else str(value)
+        if row["values"][ci] != new:
+            row["values"][ci] = new
+            self._schedule_redraw()
+        return None
+
+    def item(self, iid, option=None, **kw):
+        row = self._row_by_iid.get(str(iid))
+        if row is None:
+            return None
+        if option is None and not kw:
+            return {"values": tuple(row["values"]), "tags": row["tags"]}
+        if option == "values":
+            return tuple(row["values"])
+        if option == "tags":
+            return row["tags"]
+        return None
+
+    # ---------- 选择 ----------
+    def selection(self):
+        return tuple(r["iid"] for r in self._rows
+                     if r["iid"] in self._selection)
+
+    def selection_set(self, *iids):
+        new = set(str(x) for x in iids if str(x) in self._row_by_iid)
+        if len(new) == 1:
+            self._sel_anchor = next(iter(new))
+        elif self._sel_anchor not in new:
+            self._sel_anchor = None
+        if new != self._selection:
+            self._selection = new
+            self._schedule_redraw()
+            self._emit_select()
+
+    def selection_remove(self, *iids):
+        drop = set(str(x) for x in iids)
+        if self._selection & drop:
+            self._selection -= drop
+            if self._sel_anchor in drop:
+                self._sel_anchor = next(iter(self._selection), None)
+            self._schedule_redraw()
+            self._emit_select()
+
+    def _emit_select(self):
+        if self._sel_event_job is not None:
+            return
+        try:
+            self._sel_event_job = self.after_idle(self._fire_select)
+        except tk.TclError:
+            self._sel_event_job = None
+
+    def _fire_select(self):
+        self._sel_event_job = None
+        try:
+            self.event_generate("<<TreeviewSelect>>")
+        except tk.TclError:
+            pass
+
+    def see(self, iid):
+        row = self._row_by_iid.get(str(iid))
+        if row is None:
+            return
+        idx = self._rows.index(row)
+        _w, h = self._view_size()
+        body_h = max(1, h - self._header_h)
+        y = idx * self._row_h
+        if y < self._yscroll:
+            self._yscroll = y
+        elif y + self._row_h > self._yscroll + body_h:
+            self._yscroll = y + self._row_h - body_h
+        self._clamp_scroll()
+        self._redraw()
+        self._notify_scroll()
+
+    # ---------- 命中 / 坐标 ----------
+    def _col_x(self, cid):
+        if cid in self._hidden:
+            return None
+        x = -self._xscroll
+        for c in self._columns:
+            if c in self._hidden:
+                continue
+            if c == cid:
+                return x
+            x += self._widths.get(c, 80)
+        return None
+
+    def bbox(self, iid, column=None):
+        iid = str(iid)
+        row = self._row_by_iid.get(iid)
+        if row is None:
+            return ""
+        idx = self._rows.index(row)
+        w, h = self._view_size()
+        y = self._header_h + idx * self._row_h - self._yscroll
+        if y + self._row_h <= self._header_h or y >= h:
+            return ""
+        if column is None:
+            return (0, y, w, self._row_h)
+        x = self._col_x(column)
+        if x is None:
+            return ""
+        cw = self._widths.get(column, 80)
+        if x + cw <= 0 or x >= w:
+            return ""
+        return (x, y, cw, self._row_h)
+
+    def identify_row(self, y):
+        try:
+            y = int(y)
+        except (TypeError, ValueError):
+            return ""
+        _w, h = self._view_size()
+        if y < self._header_h or y >= h:
+            return ""
+        idx = int((y - self._header_h + self._yscroll) // self._row_h)
+        if 0 <= idx < len(self._rows):
+            return self._rows[idx]["iid"]
+        return ""
+
+    def identify_column(self, x):
+        try:
+            x = int(x)
+        except (TypeError, ValueError):
+            return ""
+        px = x + self._xscroll
+        acc = 0
+        for i, c in enumerate(self._columns):
+            if c in self._hidden:
+                continue
+            cw = self._widths.get(c, 80)
+            if acc <= px < acc + cw:
+                return "#%d" % (i + 1)
+            acc += cw
+        return ""
+
+    def identify_region(self, x, y):
+        try:
+            y = int(y)
+        except (TypeError, ValueError):
+            return "nothing"
+        if y < 0:
+            return "nothing"
+        if y < self._header_h:
+            return "heading"
+        return "cell" if self.identify_row(y) else "nothing"
+
+    # ---------- 绘制 ----------
+    def _schedule_redraw(self):
+        if self._redraw_job is not None:
+            return
+        try:
+            self._redraw_job = self.after_idle(self._redraw)
+        except tk.TclError:
+            self._redraw_job = None
+
+    def _fit_text(self, text, maxw):
+        if not text or maxw <= 0:
+            return ""
+        key = (text, maxw)
+        got = self._measure_cache.get(key)
+        if got is not None:
+            return got
+        if self._font.measure(text) <= maxw:
+            out = text
+        else:
+            ell = "…"
+            lo, hi = 0, len(text)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if self._font.measure(text[:mid] + ell) <= maxw:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            out = (text[:lo] + ell) if lo else ""
+        if len(self._measure_cache) > 5000:
+            self._measure_cache.clear()
+        self._measure_cache[key] = out
+        return out
+
+    def _redraw(self):
+        self._redraw_job = None
+        try:
+            w, h = self._view_size()
+            if w <= 1 or h <= 1:
+                return
+            super(CanvasTable, self).delete("all")
+            hh = self._header_h
+            rh = self._row_h
+            n = len(self._rows)
+            first = max(0, int(self._yscroll // rh)) if n else 0
+            rows_fit = (h - hh + rh - 1) // rh + 1
+            last = min(n, first + rows_fit)
+            for idx in range(first, last):
+                row = self._rows[idx]
+                y = hh + idx * rh - self._yscroll
+                if y + rh <= hh or y >= h:
+                    continue
+                iid = row["iid"]
+                selected = iid in self._selection
+                if selected:
+                    self.create_rectangle(0, y, w, y + rh, fill=BRAND,
+                                          outline="")
+                x = -self._xscroll
+                vals = row["values"]
+                for ci, cid in enumerate(self._columns):
+                    if cid in self._hidden:
+                        continue
+                    cw = self._widths.get(cid, 80)
+                    if x + cw > 0 and x < w:
+                        txt = vals[ci] if ci < len(vals) else ""
+                        if txt:
+                            txt = self._fit_text(str(txt), max(8, cw - 8))
+                            if txt:
+                                anc = self._anchors.get(cid, "center")
+                                if anc == "w":
+                                    tx, ta = x + 4, "w"
+                                elif anc == "e":
+                                    tx, ta = x + cw - 4, "e"
+                                else:
+                                    tx, ta = x + cw // 2, "center"
+                                self.create_text(
+                                    tx, y + rh // 2, text=txt, anchor=ta,
+                                    fill=("#FFFFFF" if selected else "#2b3440"),
+                                    font=self._font)
+                    x += cw
+            # 表头最后画，遮住滚到表头下面的半行
+            self.create_rectangle(0, 0, w, hh, fill="#FFFFFF", outline="")
+            x = -self._xscroll
+            for cid in self._columns:
+                if cid in self._hidden:
+                    continue
+                cw = self._widths.get(cid, 80)
+                if x + cw > 0 and x < w:
+                    self.create_line(x, 0, x, hh, fill=EDGE_LINE)
+                    txt = str(self._headings.get(cid, cid) or "")
+                    hpad = 2 if cid == "refresh" else 8
+                    txt = self._fit_text(txt, max(8, cw - hpad))
+                    if txt:
+                        anc = self._heading_anchor.get(cid, "center")
+                        if anc == "w":
+                            tx, ta = x + 4, "w"
+                        elif anc == "e":
+                            tx, ta = x + cw - 4, "e"
+                        else:
+                            tx, ta = x + cw // 2, "center"
+                        self.create_text(tx, hh // 2 - 2, text=txt, anchor=ta,
+                                         fill="#2b3440", font=self._font)
+                x += cw
+            self.create_line(0, hh - 1, w, hh - 1, fill=EDGE_LINE)
+        except tk.TclError:
+            pass
 
 
 class _StatusBar(ttk.Label):
@@ -3394,12 +4139,6 @@ class GdbEmu(object):
             return addr - 0x100000000
         return addr
 
-    def _xlate(self, addr):
-        """主窗口地址：Heap 直接映射时用原地址（Lichii），否则换算到 alias（Eden）。"""
-        if self._heap_direct():
-            return addr
-        return self._mirror_addr(addr)
-
     # ---------- 直读镜像（fastmem + ReadProcessMemory） ----------
     def _open_mirror(self):
         """monitor get fastmem 拿宿主内存镜像，用 ReadProcessMemory 直读模拟器内存。"""
@@ -3875,6 +4614,23 @@ def _install_styles(root):
            darkcolor=[("focus", BRAND_LIGHT)],
            fieldbackground=[("disabled", "#f2f3f5"), ("readonly", "#f7f8fa")],
            foreground=[("disabled", "#9aa3ad")])
+    try:
+        # 表格里的刷新勾选框：和添加项目弹窗同款，但背景跟表格一样是白色，
+        # 不要系统按钮的灰色底
+        st.configure("Tree.TCheckbutton", background="#FFFFFF",
+                     foreground="#2b3440")
+        st.map("Tree.TCheckbutton",
+               background=[("active", "#FFFFFF"), ("pressed", "#FFFFFF"),
+                           ("selected", "#FFFFFF")],
+               foreground=[("disabled", "#9aa3ad")])
+        st.configure("TreeSel.TCheckbutton", background=BRAND,
+                     foreground="#FFFFFF")
+        st.map("TreeSel.TCheckbutton",
+               background=[("active", BRAND), ("pressed", BRAND),
+                           ("selected", BRAND)],
+               foreground=[("disabled", "#FFFFFF")])
+    except tk.TclError:
+        pass
     global CELL_BTN_W, CELL_BTN_H
     try:
         probe = tk.Button(root, text="解锁", font=UI_FONT, padx=2, pady=0,
@@ -3917,7 +4673,7 @@ class DataColumnDialog(object):
 
     def __init__(self, app, rows=None, size=4, hexmode=True, parent=None,
                  show_text=True, infer=False, show_text_option=True,
-                 allow_ref=True, data_ref=""):
+                 allow_ref=True, data_ref="", title="映射数据列"):
         self.app = app
         self.parent = parent or app.root
         self.size = size
@@ -3927,7 +4683,7 @@ class DataColumnDialog(object):
         self.data_ref = ""
         self.result = None
         self.win = tk.Toplevel(self.parent)
-        self.win.title("映射数据列")
+        self.win.title(title)
         self.win.transient(self.parent)
         self.win.resizable(True, True)
         self.win.minsize(440, 380)
@@ -4377,7 +5133,8 @@ class DataSetDialog(object):
             return
         dlg = DataColumnDialog(self.app, [], 4, True, parent=self.win,
                                show_text=True, infer=True,
-                               show_text_option=False)
+                               show_text_option=False,
+                               allow_ref=False, title="新建数据列")
         got = dlg.show()
         try:
             self.win.grab_set()
@@ -4396,7 +5153,8 @@ class DataSetDialog(object):
         dlg = DataColumnDialog(self.app, self.app.datasets.get(name) or [],
                                4, True, parent=self.win,
                                show_text=True, infer=True,
-                               show_text_option=False)
+                               show_text_option=False,
+                               allow_ref=False, title="编辑数据列：%s" % name)
         got = dlg.show()
         try:
             self.win.grab_set()
@@ -5403,6 +6161,10 @@ class OptionPicker(object):
         self._anchor = (x, y, cell_w, cell_h)
         import tkinter.font as tkfont
         self._font = tkfont.Font(font=UI_FONT)
+        # 下拉宽度只算一次：以前每次输入都 measure 全部标签，几千条时会卡
+        sample = sorted(self.labels, key=len, reverse=True)[:40]
+        self._max_w = max([self._font.measure(s) for s in sample]
+                          + [150]) + 58
         root = app.root
         top = tk.Toplevel(root)
         self.top = top
@@ -5471,8 +6233,9 @@ class OptionPicker(object):
         self.view = [k for k, key in enumerate(self.keys)
                      if not q or q in key]
         self.lb.delete(0, "end")
-        for k in self.view:
-            self.lb.insert("end", self.labels[k])
+        vals = [self.labels[k] for k in self.view]
+        for i in range(0, len(vals), 500):   # 批量插入比逐条 insert 快
+            self.lb.insert("end", *vals[i:i + 500])
         if self.view:
             try:
                 pos = self.view.index(self.current)
@@ -5496,7 +6259,7 @@ class OptionPicker(object):
             self.top.update_idletasks()
         except tk.TclError:
             return
-        tw = max([self._font.measure(s) for s in self.labels] + [150]) + 58
+        tw = self._max_w
         tw = max(tw, int(self._anchor[2]), 240)
         tw = min(tw, self.MAX_W)
         th = max(80, self.top.winfo_reqheight())
@@ -5604,8 +6367,14 @@ class App(object):
         self._colored_rows = []
         self._combo_pool = []
         self._btn_pool = []
+        self._chk_pool = []
+        self._clip_item = None
+        self._clip_owned = False
         self._cell_sync_job = None
+        self._resize_job = None
         self._drag_src = None
+        self._drag_srcs = None
+        self._render_sel_ids = None
         self._drag_dest = None
         self._drag_level = 0
         self._drag_start = (0, 0)
@@ -5617,14 +6386,14 @@ class App(object):
         geo = self.conf.get("geometry")
         if not geo:
             sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-            w, h = 900, 680
+            w, h = 760, 680
             geo = "%dx%d+%d+%d" % (w, h, max(0, (sw - w) // 2),
                                    max(0, (sh - h) // 2))
         try:
             root.geometry(geo)
         except tk.TclError:
-            root.geometry("900x680")
-        root.minsize(860, 560)
+            root.geometry("760x680")
+        root.minsize(700, 560)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self._load_cheats()
         self._build()
@@ -5790,7 +6559,7 @@ class App(object):
             self.nb.add(fr)
             outer = tk.Frame(self.tabbar, bg="#c7ccd1")
             outer.pack(side="left", fill="y", padx=(0, 2))
-            lb = tk.Label(outer, text=text, font=("Microsoft YaHei UI", 9),
+            lb = tk.Label(outer, text=text, font=UI_FONT,
                           padx=15, pady=6, cursor="hand2", bd=0, bg=self._tab_bg)
             lb.pack(padx=(1, 1), pady=(1, 0), fill="both", expand=True)
             for w in (outer, lb):
@@ -5805,11 +6574,11 @@ class App(object):
             if str(fr) == cur:
                 outer.config(bg=BRAND_DARK)
                 lb.config(bg=BRAND, fg="#FFFFFF",
-                          font=("Microsoft YaHei UI", 9, "bold"))
+                          font=UI_FONT + ("bold",))
             else:
                 outer.config(bg="#c7ccd1")
                 lb.config(bg=self._tab_bg, fg="#333333",
-                          font=("Microsoft YaHei UI", 9))
+                          font=UI_FONT)
 
     # ---------------------------------------------------------------- 功能表页
     def _build_table(self):
@@ -5817,6 +6586,18 @@ class App(object):
 
         row = ttk.Frame(f)
         row.pack(fill="x")
+        ttk.Button(row, text="保存", width=7,
+                   command=self.export_cheats).pack(side="left")
+        Tip(row.winfo_children()[-1],
+            "保存成 NCT（XML）表；连上设备时默认用 TID 命名，可选目录和文件名")
+        ttk.Button(row, text="加载", width=7,
+                   command=self.import_cheats).pack(side="left", padx=4)
+        Tip(row.winfo_children()[-1],
+            "加载 NCT（XML）表，会替换当前表")
+        self.b_refresh = ttk.Button(row, text="停止刷新", width=9,
+                                    command=self.toggle_global_refresh)
+        self.b_refresh.pack(side="left", padx=(4, 0))
+        ttk.Separator(row, orient="vertical").pack(side="left", fill="y", padx=8)
         ttk.Button(row, text="添加项目", width=9,
                    command=self.new_row).pack(side="left")
         Tip(row.winfo_children()[-1],
@@ -5834,28 +6615,15 @@ class App(object):
                    command=self.manage_datasets).pack(side="left", padx=(4, 0))
         Tip(row.winfo_children()[-1],
             "管理预设的命名映射数据；项目里在「引用」填 (名称) 调用")
-        ttk.Separator(row, orient="vertical").pack(side="left", fill="y", padx=8)
-        ttk.Button(row, text="保存", width=7,
-                   command=self.export_cheats).pack(side="left")
-        Tip(row.winfo_children()[-1],
-            "保存成 NCT（XML）表；连上设备时默认用 TID 命名，可选目录和文件名")
-        ttk.Button(row, text="加载", width=7,
-                   command=self.import_cheats).pack(side="left", padx=4)
-        Tip(row.winfo_children()[-1],
-            "加载 NCT（XML）表，会替换当前表")
-        self.b_refresh = ttk.Button(row, text="停止刷新", width=10,
-                                    command=self.toggle_global_refresh)
-        self.b_refresh.pack(side="left", padx=(4, 0))
 
         body = ttk.Frame(f)
         body.pack(fill="both", expand=True, pady=(8, 0))
         left = ttk.Frame(body)
         left.pack(fill="both", expand=True)
 
-        cols = ("name", "kind", "addr", "type", "value", "now", "state",
-                "action")
-        self.tree = ttk.Treeview(left, columns=cols, show="headings",
-                                 selectmode="browse", style="Grid.Treeview")
+        cols = ("refresh", "name", "kind", "addr", "type", "value", "now",
+                "state", "action")
+        self.tree = CanvasTable(left, columns=cols)
         import tkinter.font as tkfont
         try:
             self._indent_px = max(
@@ -5864,16 +6632,17 @@ class App(object):
             self._indent_px = 13
         self._header_font = tkfont.Font(root=self.root, font=UI_FONT)
         for c, txt, w, stretch, anchor in (
-                ("name", "描述", 90, False, "w"),
-                ("kind", "类别", 124, False, "center"),
-                ("addr", "地址", 120, False, "center"),
+                ("refresh", "刷新", 33, False, "center"),
+                ("name", "描述", 123, False, "w"),
+                ("kind", "类别", 87, False, "center"),
+                ("addr", "地址", 100, False, "center"),
                 ("type", "类型", 64, False, "center"),
-                ("value", "值", 140, False, "center"),
-                ("now", "当前值", 110, False, "center"),
-                ("state", "状态", 84, False, "center"),
-                ("action", "操作", max(42, CELL_BTN_W + 10), False, "center")):
+                ("value", "值", 120, False, "center"),
+                ("now", "当前值", 70, False, "center"),
+                ("state", "状态", 47, False, "center"),
+                ("action", "操作", 64, False, "center")):
             self.tree.heading(c, text=txt)
-            min_w = {"kind": 40, "value": 120,
+            min_w = {"refresh": 33, "kind": 40, "value": 120,
                      "action": max(38, CELL_BTN_W + 6)}.get(c, 40)
             self.tree.column(c, width=w, minwidth=min_w,
                              anchor=anchor, stretch=stretch)
@@ -5894,10 +6663,15 @@ class App(object):
 
             self.tree.configure(xscrollcommand=xs)
             self.tree._xscroll_sync = xs
-        self.tree.bind("<Configure>", lambda e: self._queue_cell_sync(), add="+")
+        self.tree.bind("<Configure>", self._on_tree_configure, add="+")
         self.tree.bind("<<TreeviewSelect>>",
-                       lambda e: self._sync_overlays(), add="+")
+                       lambda e: self._on_tree_select(), add="+")
         self._apply_column_widths(self.conf.get("col_widths"))
+        hidden = self.conf.get("hidden_cols")
+        if isinstance(hidden, list):
+            for cid in hidden:
+                if cid in cols and cid != "name":
+                    self.tree.show_column(cid, False)
         self.tree.bind("<Button-1>", self.tree_click, add="+")
         self.tree.bind("<ButtonPress-1>", self.tree_press, add="+")
         self.tree.bind("<B1-Motion>", self.tree_drag_motion, add="+")
@@ -5905,19 +6679,43 @@ class App(object):
         self.tree.bind("<ButtonRelease-1>", self._columns_changed, add="+")
         self.tree.bind("<Double-1>", self.tree_dclick)
         self.tree.bind("<Button-3>", self.tree_popup)
+        self.tree.bind("<<ColumnsChanged>>",
+                       lambda e: self._queue_cell_sync(), add="+")
+        self.tree.bind("<Control-c>", self._copy_key, add="+")
+        self.tree.bind("<Control-C>", self._copy_key, add="+")
+        self.tree.bind("<Control-v>", self._paste_key, add="+")
+        self.tree.bind("<Control-V>", self._paste_key, add="+")
+        self.tree.bind("<Delete>", self._delete_key, add="+")
+        self.root.bind("<Delete>", self._delete_key, add="+")
+        self.root.bind("<Control-c>", self._copy_key, add="+")
+        self.root.bind("<Control-C>", self._copy_key, add="+")
+        self.root.bind("<Control-v>", self._paste_key, add="+")
+        self.root.bind("<Control-V>", self._paste_key, add="+")
 
         self.row_menu = tk.Menu(self.root, tearoff=0)
-        self.row_menu.add_command(label="创建表头", command=self.new_header)
-        self.row_menu.add_command(label="插入网站", command=self.new_link)
-        self.row_menu.add_separator()
-        self.row_menu.add_command(label="编辑项目", command=self.edit_row)
-        self.row_menu.add_command(label="上移",
-                                 command=lambda: self.move_row(-1))
-        self.row_menu.add_command(label="下移",
-                                 command=lambda: self.move_row(1))
-        self.row_menu.add_command(label="更改颜色…", command=self.choose_color)
-        self.row_menu.add_command(label="清除颜色", command=self.clear_color)
-        self.row_menu.add_command(label="删除", command=self.del_row)
+        self._row_menu_idx = {}
+        _mi = [0]
+
+        def _menu_add(key, label=None, command=None):
+            if label is None:
+                self.row_menu.add_separator()
+            else:
+                self.row_menu.add_command(label=label, command=command)
+            self._row_menu_idx[key] = _mi[0]
+            _mi[0] += 1
+
+        _menu_add("header", "创建表头", self.new_header)
+        _menu_add("link", "插入网站", self.new_link)
+        _menu_add("sep1")
+        _menu_add("edit", "编辑项目", self.edit_row)
+        _menu_add("copy", "复制项目", self.copy_row)
+        _menu_add("paste", "粘贴项目", self.paste_row)
+        _menu_add("sep2")
+        _menu_add("up", "上移", lambda: self.move_row(-1))
+        _menu_add("down", "下移", lambda: self.move_row(1))
+        _menu_add("color", "更改颜色…", self.choose_color)
+        _menu_add("clear", "清除颜色", self.clear_color)
+        _menu_add("del", "删除", self.del_row)
 
     def _column_widths(self):
         out = {}
@@ -5999,6 +6797,9 @@ class App(object):
 
     def render_table(self, keep=False):
         sel = self._sel if keep else None
+        forced_sel = getattr(self, "_render_sel_ids", None) if keep else None
+        if not keep:
+            self._render_sel_ids = None
         self._reset_cell_widgets()
         try:
             self.tree.delete(*self.tree.get_children())
@@ -6011,8 +6812,8 @@ class App(object):
             c = self.cheats[i]
             if is_header(c) or is_link(c):
                 self.tree.insert("", "end", iid=str(i),
-                                 values=(self._row_name(i), "", "", "",
-                                         "", "", "", ""),
+                                 values=("", self._row_name(i), "", "",
+                                         "", "", "", "", ""),
                                  tags=("header",))
                 self._header_rows.append(
                     (str(i), i, bool(c.get("open", True)), is_link(c)))
@@ -6043,13 +6844,24 @@ class App(object):
                     state = "关闭"
                 action = switch_button_text(c)
             self.tree.insert("", "end", iid=str(i),
-                             values=(self._row_name(i), kind_label,
+                             values=("", self._row_name(i), kind_label,
                                      self._addr_cell_text(c),
                                      self._type_display(c), v, now, state,
                                      action))
             if norm_color(c.get("color")):
                 self._colored_rows.append((str(i), i))
-        if sel is not None and self.tree.exists(str(sel)):
+        if forced_sel is not None:
+            self._render_sel_ids = None
+            ids = [str(x) for x in forced_sel
+                   if self.tree.exists(str(x))]
+            if ids:
+                self.tree.selection_set(*ids)
+                self.tree.see(ids[0])
+                try:
+                    self._sel = int(ids[0])
+                except ValueError:
+                    pass
+        elif sel is not None and self.tree.exists(str(sel)):
             self.tree.selection_set(str(sel))
             self.tree.see(str(sel))
         self._cell_rows = []
@@ -6102,8 +6914,24 @@ class App(object):
             pass
         if isinstance(w, ttk.Combobox):
             self._combo_pool.append(w)
+        elif isinstance(w, ttk.Checkbutton):
+            self._chk_pool.append(w)
         else:
             self._btn_pool.append(w)
+
+    def _on_tree_configure(self, ev=None):
+        """窗口缩放：合并为每 16ms 同步一次覆盖控件，表格始终显示。"""
+        if self._resize_job is not None:
+            return
+        try:
+            self._resize_job = self.root.after(16, self._do_resize_sync)
+        except tk.TclError:
+            self._resize_job = None
+
+    def _do_resize_sync(self):
+        self._resize_job = None
+        self._sync_cell_widgets()
+
 
     def _queue_cell_sync(self):
         if self._cell_sync_job is not None:
@@ -6144,6 +6972,19 @@ class App(object):
             b.bind("<MouseWheel>", self._cell_wheel)
         return b
 
+    def _acquire_check(self):
+        if self._chk_pool:
+            return self._chk_pool.pop()
+        var = tk.BooleanVar(value=False)
+        chk = ttk.Checkbutton(
+            self.tree, text="", variable=var, onvalue=True, offvalue=False,
+            style="Tree.TCheckbutton", takefocus=False, cursor="hand2")
+        chk.configure(command=lambda w=chk: self._refresh_check_click(
+            getattr(w, "_nx_i", -1)))
+        chk._nx_var = var
+        chk.bind("<MouseWheel>", self._cell_wheel)
+        return chk
+
     def _option_labels(self, c):
         opts = c.get("options") or []
         cnt = {}
@@ -6158,15 +6999,57 @@ class App(object):
             out.append(lab)
         return out
 
-    def _fill_combo(self, cb, i):
-        c = self.cheats[i]
-        cb.configure(values=self._option_labels(c))
+    def _option_labels_cached(self, c):
+        """映射标签只算一次；选项列表换了（或长度 / 引用变了）才重算。"""
+        opts = c.get("options") or []
+        sig = (id(opts), len(opts), str(c.get("data_ref") or ""))
+        if (c.get("_opt_cache_opts") is opts
+                and c.get("_opt_cache_sig") == sig
+                and isinstance(c.get("_opt_cache"), list)):
+            return c["_opt_cache"]
+        labels = self._option_labels(c)
+        c["_opt_cache_opts"] = opts
+        c["_opt_cache_sig"] = sig
+        c["_opt_cache"] = labels
+        return labels
+
+    def _modify_value_display(self, c):
+        """数值修改/锁定的「值」列显示：
+
+        勾选刷新且开了映射描述时跟随当前值；否则仍显示要写入的目标值。
+        """
+        if (c.get("options") and c.get("refresh")
+                and c.get("show_text") and c.get("now")
+                and not c.get("pending")):
+            raw = c.get("now")
+            return self._map_text(c, raw) or self._fmt_num(c, raw)
         text = self._fmt_target(c)
         if c.get("show_text"):
             mapped = self._map_target_text(c)
             if mapped:
                 text = mapped
-        cb.set("" if text == "-" else text)
+        return text
+
+    def _refresh_modify_value_cell(self, i, c):
+        """只刷新这一行的「值」格、下拉框文字（跟随当前映射描述）。"""
+        self._cell(i, "value", self._value_cell_text(c))
+        w = self._cell_widgets.get((str(i), "value"))
+        if isinstance(w, ttk.Combobox):
+            disp = self._modify_value_display(c)
+            w.set("" if disp == "-" else disp)
+
+    def _fill_combo(self, cb, i):
+        c = self.cheats[i]
+        opts = c.get("options") or []
+        labels = self._option_labels_cached(c)
+        vkey = (id(opts), len(labels), str(c.get("data_ref") or ""))
+        if getattr(cb, "_nx_vals_key", None) != vkey:
+            cb.configure(values=labels)
+            cb._nx_vals_key = vkey
+        text = self._modify_value_display(c)
+        text = "" if text == "-" else text
+        if cb.get() != text:
+            cb.set(text)
 
     def _action_text(self, c):
         """操作列单个按钮的文字。"""
@@ -6199,6 +7082,46 @@ class App(object):
         w = self._cell_widgets.get((str(i), "action"))
         if isinstance(w, tk.Button):
             w.configure(text=text)
+
+    def set_modify_refresh(self, i, on):
+        """数值修改/锁定：开启 / 停止这一行的自动刷新。"""
+        if not 0 <= i < len(self.cheats):
+            return
+        c = self.cheats[i]
+        if norm_kind(c.get("kind")) != "数值修改/锁定":
+            return
+        on = bool(on)
+        c["refresh"] = on
+        w = self._cell_widgets.get((str(i), "refresh"))
+        if isinstance(w, ttk.Checkbutton) and hasattr(w, "_nx_var"):
+            w._nx_var.set(on)
+        self._refresh_modify_value_cell(i, c)
+        if on:
+            if not self._refresh_on:
+                self._refresh_on = True
+                self._sync_refresh_button()
+            self._last_read = 0.0
+            self.status.config(text="已开启刷新：%s" % (c.get("name") or ""))
+        else:
+            self.status.config(text="已停止刷新：%s" % (c.get("name") or ""))
+        self._save_conf()
+
+    def _refresh_check_click(self, i):
+        if not 0 <= i < len(self.cheats):
+            return
+        c = self.cheats[i]
+        if norm_kind(c.get("kind")) != "数值修改/锁定":
+            return
+        w = self._cell_widgets.get((str(i), "refresh"))
+        on = (bool(w._nx_var.get())
+              if isinstance(w, ttk.Checkbutton) and hasattr(w, "_nx_var")
+              else not bool(c.get("refresh")))
+        self._sel = i
+        try:
+            self.tree.selection_set(str(i))
+        except tk.TclError:
+            pass
+        self.set_modify_refresh(i, on)
 
     def toggle_row_refresh(self, i=None):
         """数值读取：单行切换 停止 / 刷新。"""
@@ -6236,7 +7159,7 @@ class App(object):
         if on:
             self._last_read = 0.0
         self.status.config(
-            text="全部数值读取：%s" % ("开始刷新" if on else "已停止刷新"))
+            text="全部刷新：%s" % ("开始刷新" if on else "已停止刷新"))
 
     def _place_action_button(self, key, i, text, x, y, w, h, used):
         b = self._cell_widgets.get(key)
@@ -6247,7 +7170,9 @@ class App(object):
             b = self._acquire_button()
             self._cell_widgets[key] = b
         b._nx_i = i
-        b.configure(text=text, foreground="#000000")
+        if getattr(b, "_nx_btn_text", None) != text:
+            b.configure(text=text, foreground="#000000")
+            b._nx_btn_text = text
         b.place(x=x, y=y, width=w, height=h)
         b.lift()
         used.add(id(b))
@@ -6263,6 +7188,10 @@ class App(object):
         if not hasattr(self, "tree"):
             return
         used = set()
+        try:
+            selected = set(self.tree.selection())
+        except tk.TclError:
+            selected = set()
         rows = getattr(self, "_cell_rows", None) or []
         total = len(rows)
         try:
@@ -6271,9 +7200,8 @@ class App(object):
             last = min(total, int(y1 * total) + 4)
         except tk.TclError:
             first, last = 0, total
-        for pos, (iid, i, has_opts) in enumerate(rows):
-            if not first <= pos < last:
-                continue
+        for pos in range(first, min(last, total)):
+            iid, i, has_opts = rows[pos]
             if not 0 <= i < len(self.cheats):
                 continue
             try:
@@ -6281,6 +7209,37 @@ class App(object):
                     continue
             except tk.TclError:
                 return
+            c = self.cheats[i]
+            kind = norm_kind(c.get("kind"))
+            key = (iid, "refresh")
+            chk = self._cell_widgets.get(key)
+            box = (self.tree.bbox(iid, "refresh")
+                   if kind == "数值修改/锁定" else "")
+            if box:
+                if not isinstance(chk, ttk.Checkbutton):
+                    if chk is not None:
+                        del self._cell_widgets[key]
+                        self._release_cell_widget(chk)
+                    chk = self._acquire_check()
+                    self._cell_widgets[key] = chk
+                chk._nx_i = i
+                want = bool(c.get("refresh"))
+                if chk._nx_var.get() != want:
+                    chk._nx_var.set(want)
+                sty = ("TreeSel.TCheckbutton" if iid in selected
+                       else "Tree.TCheckbutton")
+                if getattr(chk, "_nx_style", None) != sty:
+                    chk.configure(style=sty)
+                    chk._nx_style = sty
+                cw = min(box[2] - 4, 24)
+                chk.place(x=box[0] + max(0, (box[2] - cw) // 2),
+                          y=box[1] + 1, width=max(16, cw),
+                          height=max(16, box[3] - 2))
+                chk.lift()
+                used.add(id(chk))
+            elif chk is not None:
+                del self._cell_widgets[key]
+                self._release_cell_widget(chk)
             key = (iid, "value")
             w = self._cell_widgets.get(key)
             box = self.tree.bbox(iid, "value") if has_opts else ""
@@ -6303,7 +7262,6 @@ class App(object):
                 self._release_cell_widget(w)
             key = (iid, "action")
             box = self.tree.bbox(iid, "action")
-            c = self.cheats[i]
             if box:
                 y = box[1] + 1
                 h = max(18, box[3] - 2)
@@ -6318,6 +7276,18 @@ class App(object):
                 del self._cell_widgets[k]
                 self._release_cell_widget(w)
         self._sync_overlays()
+
+    def _on_tree_select(self):
+        sel = self.tree.selection()
+        if sel:
+            try:
+                i = int(sel[0])
+                if 0 <= i < len(self.cheats):
+                    self._sel = i
+            except (TypeError, ValueError):
+                pass
+        self._sync_overlays()
+        self._queue_cell_sync()
 
     def _sync_overlays(self):
         self._sync_header_boxes()
@@ -6563,10 +7533,13 @@ class App(object):
         cv.create_text(level * self._indent_px + 2, h // 2,
                        text=name, anchor="w", fill=fg, font=UI_FONT)
 
-    def _overlay_select(self, i):
+    def _overlay_select(self, i, state=0):
         self._sel = i
         try:
-            self.tree.selection_set(str(i))
+            if state & 0x5:
+                self.tree.select_for_click(str(i), state)
+            elif str(i) not in self.tree.selection():
+                self.tree.selection_set(str(i))
             self.tree.focus_set()
         except tk.TclError:
             pass
@@ -6578,6 +7551,7 @@ class App(object):
         e2 = type("NxEv", (), {})()
         e2.x = box[0] + ev.x
         e2.y = box[1] + ev.y
+        e2.state = getattr(ev, "state", 0)
         return e2
 
     def _overlay_popup(self, i, ev):
@@ -6589,7 +7563,7 @@ class App(object):
     def _name_overlay_press(self, i, ev):
         if not 0 <= i < len(self.cheats):
             return "break"
-        self._overlay_select(i)
+        self._overlay_select(i, getattr(ev, "state", 0))
         e2 = self._overlay_tree_event(i, ev)
         if e2:
             self.tree_press(e2)
@@ -6626,7 +7600,7 @@ class App(object):
         if not 0 <= i < len(self.cheats):
             return "break"
         c = self.cheats[i]
-        self._overlay_select(i)
+        self._overlay_select(i, getattr(ev, "state", 0))
         if not is_link(c):
             bx = level_of(c) * self._indent_px + 1
             if bx - 1 <= ev.x <= bx + 16:
@@ -6750,7 +7724,7 @@ class App(object):
             return
         c = self.cheats[i]
         opts = c.get("options") or []
-        labels = self._option_labels(c)
+        labels = self._option_labels_cached(c)
         if not labels:
             self._manual_value(i)
             return
@@ -6802,6 +7776,42 @@ class App(object):
             return self._sel
         return i if 0 <= i < len(self.cheats) else self._sel
 
+    def _sel_indices(self):
+        """当前多选的行下标（升序）；没选中时退回 _sel。"""
+        out = []
+        for iid in self.tree.selection():
+            try:
+                i = int(iid)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= i < len(self.cheats):
+                out.append(i)
+        if not out and self._sel is not None \
+                and 0 <= self._sel < len(self.cheats):
+            out = [self._sel]
+        return sorted(set(out))
+
+    def _selected_blocks(self, indices=None):
+        """把选中下标展开成可整体移动的块：表头连同子项，其他行单行。"""
+        if indices is None:
+            indices = self._sel_indices()
+        want = set(indices)
+        blocks = []
+        i = 0
+        n = len(self.cheats)
+        while i < n:
+            if i in want:
+                if is_header(self.cheats[i]):
+                    j = self._subtree_end(i)
+                    blocks.append((i, j))
+                    i = j
+                else:
+                    blocks.append((i, i + 1))
+                    i += 1
+            else:
+                i += 1
+        return blocks
+
     def _drag_reset(self, clear=True):
         self._hide_drag_line()
         self._dragging = False
@@ -6811,6 +7821,7 @@ class App(object):
             pass
         if clear:
             self._drag_src = None
+            self._drag_srcs = None
             self._drag_dest = None
             self._drag_level = 0
 
@@ -6849,11 +7860,17 @@ class App(object):
             return
         if not 0 <= i < len(self.cheats):
             return
+        if getattr(ev, "state", 0) & 0x5:   # Shift / Ctrl 用来多选，不启动拖动
+            return
         key = self._cell_key_at(iid, ev.x)
-        if not key or key in ("action", "value"):
+        if not key or key in ("action", "value", "refresh"):
             return
         self._dragging = False
         self._drag_src = i
+        srcs = self._sel_indices()
+        if i not in srcs:
+            srcs = [i]
+        self._drag_srcs = srcs
         self._drag_dest = None
         self._drag_start = (ev.x, ev.y)
 
@@ -6864,7 +7881,8 @@ class App(object):
         self._dragging = True
         try:
             self.tree.config(cursor="fleur")
-            self.tree.selection_set(str(self._drag_src))
+            srcs = self._drag_srcs or [self._drag_src]
+            self.tree.selection_set(*[str(x) for x in srcs])
         except tk.TclError:
             pass
         self.status.config(text="拖动到目标位置后松开…")
@@ -6938,9 +7956,9 @@ class App(object):
             return
         dest, level, line_y = target
         src = self._drag_src
-        if src is not None and is_header(self.cheats[src]):
-            end = self._subtree_end(src)
-            if src < dest < end:          # 不能拖进自己的子项
+        srcs = self._drag_srcs or ([src] if src is not None else [])
+        for s, e in self._selected_blocks(srcs):
+            if s < dest < e:              # 不能拖进所选表头自己的子项
                 self._drag_dest = None
                 self._hide_drag_line()
                 return
@@ -6978,11 +7996,26 @@ class App(object):
     def tree_drag_release(self, ev):
         was_drag = self._dragging
         src, dest = self._drag_src, self._drag_dest
+        srcs = list(self._drag_srcs or ([src] if src is not None else []))
         level = self._drag_level
         self._drag_reset()
         if not was_drag:
             return
-        if (src is None or dest is None or not 0 <= src < len(self.cheats)):
+        if not srcs or dest is None:
+            self.status.config(text="")
+            return
+        if len(srcs) > 1:
+            res = self._move_blocks(srcs, dest, level)
+            if res is None:
+                self.status.config(text="")
+                return
+            dest_new = res[0]
+            self.render_table(keep=True)
+            self.status.config(text="已移动 %d 个项目到第 %d 行"
+                                    % (len(srcs), dest_new + 1))
+            return
+        src = srcs[0]
+        if not 0 <= src < len(self.cheats):
             self.status.config(text="")
             return
         item = self.cheats[src]
@@ -7010,6 +8043,7 @@ class App(object):
             pass
         self._sel = None
         self._sync_overlays()
+        self._queue_cell_sync()
 
     def tree_click(self, ev):
         """操作列按钮 / 值列下拉 / 点空白取消选中。"""
@@ -7060,6 +8094,10 @@ class App(object):
         if not key:
             self._clear_selection()
             return "break"
+        if key == "refresh":
+            if kind == "数值修改/锁定":
+                self.set_modify_refresh(i, not bool(c.get("refresh")))
+            return
         if key == "action":
             if kind == "数值修改/锁定":
                 self._action_click(i)
@@ -7098,6 +8136,8 @@ class App(object):
             return
         kind = norm_kind(c.get("kind"))
         if key == "action":
+            return
+        if key == "refresh":
             return
         if key == "value" and kind == "数值修改/锁定":
             self._sel = i
@@ -7287,55 +8327,231 @@ class App(object):
                    c.get("pending") or self._fmt_num(c, c.get("now")))
         self._sync_cell_widgets()
 
-    def _write_value(self, i, text):
-        """直接写内存（内部 / 测试用；当前值格现在只改目标值）。"""
-        if not 0 <= i < len(self.cheats):
+    def _menu_set(self, key, state=None, label=None):
+        idx = self._row_menu_idx.get(key)
+        if idx is None:
             return
+        try:
+            if state is not None:
+                self.row_menu.entryconfigure(idx, state=state)
+            if label is not None:
+                self.row_menu.entryconfigure(idx, label=label)
+        except tk.TclError:
+            pass
+
+    def _copy_payload(self, c):
+        """项目 → 可复制的纯数据（保留映射/刷新/颜色/层级，去掉运行状态）。"""
+        item = copy.deepcopy(c)
+        for k in COPY_DROP_KEYS:
+            item.pop(k, None)
+        return item
+
+    def _set_clip_item(self, item):
+        self._clip_item = copy.deepcopy(item)
+        self._clip_owned = False
+        try:
+            text = json.dumps({CLIP_MARK: 1, "item": item},
+                              ensure_ascii=False)
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.root.update_idletasks()
+            self._clip_owned = True
+        except (tk.TclError, TypeError, ValueError):
+            pass
+
+    def _get_clip_item(self):
+        try:
+            text = self.root.clipboard_get()
+        except tk.TclError:
+            text = ""
+        if text:
+            try:
+                data = json.loads(text)
+            except (ValueError, TypeError):
+                data = None
+            if (isinstance(data, dict) and data.get(CLIP_MARK) == 1
+                    and isinstance(data.get("item"), dict)):
+                item = data["item"]
+                if not (item.get("header") or item.get("link")):
+                    return item
+                return None
+            if self._clip_owned:
+                return None          # 剪贴板已被外部内容替换
+        if isinstance(self._clip_item, dict):
+            return copy.deepcopy(self._clip_item)
+        return None
+
+    def copy_row(self, i=None):
+        """复制选中的项目（表头 / 网址行不复制）。"""
+        if i is None:
+            i = self._sel_index()
+        if i is None or not (0 <= i < len(self.cheats)):
+            self.status.config(text="先选一个项目再复制")
+            return False
         c = self.cheats[i]
         if is_header(c):
-            self.status.config(text="表头不能写内存")
-            return
+            self.status.config(text="表头不能复制为项目")
+            return False
         if is_link(c):
-            self.status.config(text="网址行不能写内存")
-            return
-        if (c.get("kind") or "") == "数值读取":
-            self.status.config(text="数值读取项目的当前值是只读的")
-            return
-        size = size_of(c["type"])
+            self.status.config(text="网址行不能复制为项目")
+            return False
+        item = self._copy_payload(c)
+        item["level"] = level_of(c)
+        self._set_clip_item(item)
+        self.status.config(text="已复制项目：%s" % (c.get("name") or "项目"))
+        return True
+
+    def paste_row(self):
+        """粘贴剪贴板里的项目：插到选中行下面（表头下作为子项），保留缩进。"""
+        item = self._get_clip_item()
+        if not isinstance(item, dict):
+            self.status.config(text="剪贴板里没有可粘贴的项目")
+            return False
+        raw_typ = str(item.get("type") or "")
         try:
-            raw = parse_typed(text, c["type"], self._row_hex(c))
-        except ValueError as e:
-            self.status.config(text="× " + str(e))
+            got = entry_from_dict(copy.deepcopy(item), "项目",
+                                  default_hex=bool(item.get("hex", True)))
+        except Exception:                   # noqa: BLE001
+            got = None
+        if not got:
+            self.status.config(text="× 剪贴板里的项目格式无效")
+            return False
+        if raw_typ in TYPES or is_byte_array_type(raw_typ):
+            got["type"] = raw_typ
+        for k in COPY_DROP_KEYS:
+            got.pop(k, None)
+        got["on"] = False
+        got["sw_on"] = False
+        color = norm_color(item.get("color"))
+        if color:
+            got["color"] = color
+        ref = str(item.get("data_ref") or "").strip()
+        if ref:
+            got["data_ref"] = ref
+        try:
+            lvl = max(0, int(item.get("level") or 0))
+        except (TypeError, ValueError):
+            lvl = 0
+        i = self._sel_index()
+        if i is not None and 0 <= i < len(self.cheats):
+            dest = i + 1
+            level = (level_of(self.cheats[i]) + 1 if is_header(self.cheats[i])
+                     else level_of(self.cheats[i]))
+        else:
+            dest = len(self.cheats)
+            level = lvl
+        level = max(0, min(level, self._max_level_before(dest)))
+        got["level"] = level
+        self.cheats.insert(dest, got)
+        normalize_levels(self.cheats)
+        self._open_ancestors(dest)
+        self._sel = dest
+        self.render_table(keep=True)
+        self._save_conf()
+        self.status.config(text="已粘贴项目：%s" % (got.get("name") or "项目"))
+        self.refresh_addresses()
+        return True
+
+    def _table_hotkey_ok(self):
+        """输入框 / 下拉框 / 行内编辑框保留它们自己的 Ctrl+C / Ctrl+V。"""
+        try:
+            w = self.root.focus_get()
+        except (tk.TclError, KeyError):
+            return True
+        if w is None or w is self.tree:
+            return True
+        try:
+            if w.winfo_toplevel() is not self.root:
+                return False
+            cls = w.winfo_class()
+        except tk.TclError:
+            return True
+        return cls not in ("Entry", "TEntry", "Text", "TCombobox",
+                           "Spinbox", "TSpinbox")
+
+    def _copy_key(self, ev=None):
+        if not self._table_hotkey_ok():
+            return None
+        self.copy_row()
+        return "break"
+
+    def _paste_key(self, ev=None):
+        if not self._table_hotkey_ok():
+            return None
+        self.paste_row()
+        return "break"
+
+    def _delete_key(self, ev=None):
+        if not self._table_hotkey_ok():
+            return None
+        i = self._sel_index()
+        if i is None or not 0 <= i < len(self.cheats):
+            self.status.config(text="先选一行再删除")
+            return "break"
+        self.del_row()
+        return "break"
+
+    def _column_menu_popup(self, x_root, y_root):
+        """表头右键：显示 / 隐藏列（描述列必需）。"""
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="显示 / 隐藏列", state="disabled")
+        menu.add_separator()
+        vars_ = {}
+        for cid in self.tree["columns"]:
+            label = str(self.tree.heading(cid).get("text") or cid)
+            if cid == "name":
+                menu.add_command(label="%s（始终显示）" % label,
+                                 state="disabled")
+                continue
+            var = tk.BooleanVar(value=self.tree.is_column_visible(cid))
+            vars_[cid] = var
+            menu.add_checkbutton(
+                label=label, variable=var,
+                command=lambda cid=cid, v=var: self._toggle_column(cid, v.get()))
+        menu.add_separator()
+        menu.add_command(label="显示全部列", command=self.show_all_columns)
+        self._column_menu = menu
+        self._column_menu_vars = vars_
+        try:
+            menu.tk_popup(x_root, y_root)
+        finally:
+            try:
+                menu.grab_release()
+            except tk.TclError:
+                pass
+
+    def _toggle_column(self, cid, visible):
+        if cid == "name":
             return
-        n = self.n
-        self.status.config(text="正在写入 %s…" % c["name"])
+        if not self.tree.show_column(cid, visible):
+            return
+        hidden = list(self.tree.hidden_columns())
+        if hidden:
+            self.conf["hidden_cols"] = hidden
+        else:
+            self.conf.pop("hidden_cols", None)
+        self._save_conf()
+        label = str(self.tree.heading(cid).get("text") or cid)
+        self.status.config(text="已%s「%s」列"
+                                % ("显示" if visible else "隐藏", label))
+        self._sync_cell_widgets()
 
-        def job():
-            addr = self.eval_pointer(c["expr"])
-            n.write(addr, raw)
-            # 数值修改/锁定 只单向发送，不回读
-            back = (raw if (c.get("kind") or "") == "数值修改/锁定"
-                    else n.read(addr, size))
-            return addr, back
-
-        def done(r):
-            addr, back = r
-            c["addr"] = addr
-            c["now"] = back
-            c["state"] = "已修改"
-            c.pop("pending", None)
-            shown = (self._fmt_num(c, back)
-                     if (c.get("kind") or "") == "数值修改/锁定"
-                     else self._fmt_raw(c, back))
-            self._cell(i, "addr", fmt_addr(addr))
-            self._cell(i, "now", shown)
-            self._cell(i, "state", "已修改")
-            self.status.config(text="0x%X = %s" % (addr, shown))
-
-        self.run(job, done, None,
-                 on_error=lambda m: self.status.config(text="× " + short_err(m)))
+    def show_all_columns(self):
+        changed = False
+        for cid in list(self.tree.hidden_columns()):
+            if self.tree.show_column(cid, True):
+                changed = True
+        if changed:
+            self.conf.pop("hidden_cols", None)
+            self._save_conf()
+            self.tree.event_generate("<<ColumnsChanged>>", when="tail")
+            self._sync_cell_widgets()
+            self.status.config(text="已显示全部列")
 
     def tree_popup(self, ev):
+        if 0 <= ev.y < getattr(self.tree, "_header_h", 0):
+            self._column_menu_popup(ev.x_root, ev.y_root)
+            return
         iid = self.tree.identify_row(ev.y)
         if iid:
             try:
@@ -7344,27 +8560,31 @@ class App(object):
                 return
             self._popup_row_menu(i, ev.x_root, ev.y_root)
             return
-        # 表格空白处：取消选中，只允许新建（根级）表头
+        # 表格空白处：取消选中，只允许新建（根级）表头 / 粘贴项目
         try:
             self.tree.selection_remove(*self.tree.selection())
         except tk.TclError:
             pass
         self._sel = None
-        self.row_menu.entryconfigure(0, state="normal")
-        self.row_menu.entryconfigure(1, state="normal")
-        self.row_menu.entryconfigure(3, label="编辑项目", state="disabled")
-        for idx in (4, 5, 6, 7, 8):
-            self.row_menu.entryconfigure(idx, state="disabled")
+        self._menu_set("header", state="normal", label="创建表头")
+        self._menu_set("link", state="normal")
+        self._menu_set("edit", label="编辑项目", state="disabled")
+        self._menu_set("copy", state="disabled")
+        self._menu_set("paste", state=("normal" if self._get_clip_item()
+                                      else "disabled"))
+        for key in ("up", "down", "color", "clear", "del"):
+            self._menu_set(key, state="disabled")
         self.row_menu.tk_popup(ev.x_root, ev.y_root)
 
     def _popup_row_menu(self, i, x_root, y_root):
         if not 0 <= i < len(self.cheats):
             return
+        if str(i) not in self.tree.selection():
+            try:
+                self.tree.selection_set(str(i))
+            except tk.TclError:
+                pass
         self._sel = i
-        try:
-            self.tree.selection_set(str(i))
-        except tk.TclError:
-            pass
         c = None
         try:
             c = self.cheats[i]
@@ -7374,16 +8594,24 @@ class App(object):
                 label = "更改描述"
             else:
                 label = "编辑项目"
-            self.row_menu.entryconfigure(3, label=label)
+            self._menu_set("edit", label=label)
         except (IndexError, tk.TclError):
             pass
-        self.row_menu.entryconfigure(0, state="normal")
-        self.row_menu.entryconfigure(1, state="normal")
-        for idx in (3, 4, 5, 6, 8):
-            self.row_menu.entryconfigure(idx, state="normal")
+        n_sel = len(self._sel_indices())
+        self._menu_set(
+            "header", state="normal",
+            label=("创建表头（收纳 %d 项）" % n_sel) if n_sel > 1
+            else "创建表头")
+        self._menu_set("link", state="normal")
+        for key in ("edit", "up", "down", "del"):
+            self._menu_set(key, state="normal")
+        is_proj = bool(c) and not is_header(c) and not is_link(c)
+        self._menu_set("copy", state="normal" if is_proj else "disabled")
+        self._menu_set("paste", state=("normal" if self._get_clip_item()
+                                      else "disabled"))
+        self._menu_set("color", state="normal")
         has_color = bool(norm_color(c.get("color"))) if c else False
-        self.row_menu.entryconfigure(
-            7, state="normal" if has_color else "disabled")
+        self._menu_set("clear", state="normal" if has_color else "disabled")
         self.row_menu.tk_popup(x_root, y_root)
 
     def choose_color(self, i=None):
@@ -7522,6 +8750,8 @@ class App(object):
         c.pop("pending", None)
         c.pop("_sw_saved", None)
         new_kind = norm_kind(c.get("kind"))
+        if new_kind != "数值修改/锁定":
+            c["refresh"] = False
         new_off = (c.get("off_expr"), c.get("off_type"),
                    c.get("off_value"), c.get("off_code"))
         new_code = c.get("code") or ""
@@ -7553,18 +8783,49 @@ class App(object):
         self.refresh_addresses()
 
     def new_header(self):
-        """右键「创建表头」：在选中行上方插入一个分组表头。"""
-        i = self._sel_index()
-        if i is None:
-            i = len(self.cheats)
-        lv = level_of(self.cheats[i]) if i < len(self.cheats) else 0
+        """右键「创建表头」：单选在选中行上方插入；多选则收纳所选行。"""
+        sel_idx = self._sel_indices()
         from tkinter import simpledialog
-        name = simpledialog.askstring("创建表头", "表头名称：",
+        title = ("创建表头（收纳 %d 项）" % len(sel_idx)
+                 if len(sel_idx) > 1 else "创建表头")
+        name = simpledialog.askstring(title, "表头名称：",
                                       initialvalue="新表头",
                                       parent=self.root)
         if name is None:
             return
         name = " ".join(name.split()) or "新表头"
+        if len(sel_idx) > 1:
+            blocks = self._selected_blocks(sel_idx)
+            if not blocks:
+                return
+            first = blocks[0][0]
+            lv = level_of(self.cheats[first])
+            removed = set()
+            for s, e in blocks:
+                removed.update(range(s, e))
+            moved = [self.cheats[s:e] for s, e in blocks]
+            rest = [c for idx, c in enumerate(self.cheats)
+                    if idx not in removed]
+            header = {"header": True, "name": name,
+                      "open": True, "level": lv}
+            for blk in moved:
+                if not blk:
+                    continue
+                delta = (lv + 1) - level_of(blk[0])
+                for x in blk:
+                    x["level"] = max(0, level_of(x) + delta)
+            flat = [x for blk in moved for x in blk]
+            self.cheats[:] = rest[:first] + [header] + flat + rest[first:]
+            normalize_levels(self.cheats)
+            self._open_ancestors(first)
+            self._sel = first
+            self._render_sel_ids = [first]
+            self.render_table(keep=True)
+            self.status.config(text="已创建表头「%s」（收纳 %d 项）"
+                                    % (name, len(sel_idx)))
+            return
+        i = sel_idx[0] if sel_idx else len(self.cheats)
+        lv = level_of(self.cheats[i]) if i < len(self.cheats) else 0
         self.cheats.insert(i, {"header": True, "name": name,
                                "open": True, "level": lv})
         normalize_levels(self.cheats)
@@ -7597,6 +8858,7 @@ class App(object):
             return
         got["on"] = False
         got["sw_on"] = False
+        got["refresh"] = False
         self.cheats.append(got)
         self._sel = len(self.cheats) - 1
         self.render_table(keep=True)
@@ -7671,6 +8933,40 @@ class App(object):
         normalize_levels(self.cheats)
         self._open_ancestors(dest)
         return dest
+
+    def _move_blocks(self, srcs, dest, level):
+        """多选整体移动：选中块按原顺序插到 dest 前，缩进到 level。"""
+        blocks = self._selected_blocks(srcs)
+        if not blocks:
+            return None
+        removed = set()
+        for s, e in blocks:
+            if s < dest < e:
+                return None
+            removed.update(range(s, e))
+        moved = [self.cheats[s:e] for s, e in blocks]
+        rest = [c for idx, c in enumerate(self.cheats) if idx not in removed]
+        dest_adj = dest - sum(1 for idx in removed if idx < dest)
+        dest_adj = max(0, min(dest_adj, len(rest)))
+        level = max(0, min(level, self._max_level_before(dest_adj, rest)))
+        for blk in moved:
+            if not blk:
+                continue
+            delta = level - level_of(blk[0])
+            for x in blk:
+                x["level"] = max(0, level_of(x) + delta)
+        flat = [x for blk in moved for x in blk]
+        self.cheats[:] = rest[:dest_adj] + flat + rest[dest_adj:]
+        normalize_levels(self.cheats)
+        self._open_ancestors(dest_adj)
+        starts = []
+        pos = dest_adj
+        for blk in moved:
+            starts.append(pos)
+            pos += len(blk)
+        self._render_sel_ids = starts
+        self._sel = starts[0] if starts else None
+        return dest_adj, starts
 
     def _move_sibling(self, i, delta):
         """上移/下移：只在同级兄弟之间移动，保持缩进。"""
@@ -7891,11 +9187,7 @@ class App(object):
             off_txt = self._fmt_side_text(c, False, c.get("off_value"))
             return "%s / %s" % (on_txt, off_txt)
         if kind == "数值修改/锁定":
-            v = self._fmt_target(c)
-            if c.get("show_text"):
-                mapped = self._map_target_text(c)
-                if mapped:
-                    v = mapped
+            v = self._modify_value_display(c)
             if c.get("options"):
                 v = (v + " ▾") if v not in ("", "-") else "▾"
             return v
@@ -7912,18 +9204,6 @@ class App(object):
         except ValueError:
             return text
         return format_typed(c["type"], raw, self._row_hex(c))
-
-    def _fmt_text(self, c, text, typ=None):
-        """项目里存的数值文本 → 按项目进制显示（可按指定类型）。"""
-        text = str(text or "").strip()
-        if not text:
-            return "-"
-        use_typ = typ or c.get("type") or "4 字节"
-        try:
-            raw = parse_typed(text, use_typ, self._row_hex(c))
-        except ValueError:
-            return text
-        return format_typed(use_typ, raw, self._row_hex(c))
 
     def _row_packed(self, c):
         hexmode = (self._target_hexmode(c)
@@ -8388,41 +9668,6 @@ class App(object):
         self.run(job, done, None,
                  on_error=lambda m: self.status.config(text="× " + short_err(m)))
 
-    def read_once(self):
-        i = self._sel_index()
-        if i is None:
-            self.status.config(text="先在表格里选一行")
-            return
-        if not self._need_link():
-            return
-        c = self.cheats[i]
-        if is_header(c):
-            self.status.config(text="表头没有可读取的数值")
-            return
-        if is_link(c):
-            self.status.config(text="网址行没有可读取的数值")
-            return
-        size = size_of(c["type"])
-        n = self.n
-        self.status.config(text="正在读取 %s…" % c["name"])
-
-        def job():
-            addr = self.eval_pointer(c["expr"])
-            raw = n.read(addr, size)
-            return addr, raw
-
-        def done(r):
-            addr, raw = r
-            c["addr"] = addr
-            c["now"] = raw
-            c["state"] = "已读取"
-            self.render_table(keep=True)
-            shown = format_typed(c["type"], raw, self._row_hex(c))
-            self.status.config(text="0x%X = %s" % (addr, shown))
-
-        self.run(job, done, None,
-                 on_error=lambda m: self.status.config(text="× " + short_err(m)))
-
     # ---------------------------------------------------------------- 关于
     def _about_pic(self, names, size=72):
         """读关于页的图片（img 目录）；用 Pillow 平滑缩到指定大小。"""
@@ -8852,13 +10097,18 @@ class App(object):
                 reads = []
                 if (self._refresh_on
                         and now - self._last_read >= self._read_ms() / 1000.0):
-                    # 只有「数值读取」需要定时刷新；其他类型的地址只在连接 / 添加 /
-                    # 编辑时解析一次，避免实机每 300ms 被指针读取拖卡
-                    reads = [(i, c) for i, c in enumerate(self.cheats)
-                             if (c.get("kind") or KINDS[0]) == "数值读取"
-                             and not c.get("on")
-                             and not c.get("paused")
-                             and str(c.get("expr") or "").strip()]
+                    # 数值读取：受全局刷新和单行停止控制；
+                    # 数值修改/锁定：只有勾选了「刷新」列的行参与定时读取
+                    reads = []
+                    for i, c in enumerate(self.cheats):
+                        kind = c.get("kind") or KINDS[0]
+                        if not str(c.get("expr") or "").strip():
+                            continue
+                        if kind == "数值读取":
+                            if not c.get("on") and not c.get("paused"):
+                                reads.append((i, c))
+                        elif kind == "数值修改/锁定" and c.get("refresh"):
+                            reads.append((i, c))
                     if reads:
                         self._last_read = now
                 if acts or cheat_acts or reads:
@@ -8957,6 +10207,9 @@ class App(object):
                 self._cell(i, "value",
                            (self._map_text(c, raw)
                             if c.get("show_text") else "") or "-")
+            elif (kind == "数值修改/锁定" and c.get("refresh")
+                  and c.get("options") and c.get("show_text")):
+                self._refresh_modify_value_cell(i, c)
             self._cell(i, "state", state)
         for i, err in res.get("cheats", []):
             if not 0 <= i < len(self.cheats):
